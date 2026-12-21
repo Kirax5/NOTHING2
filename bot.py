@@ -17,6 +17,7 @@ waiting = {}  # what the owner is currently editing
 
 PROMPTS = {
     "reply_text": "Send the new auto-reply message.\nYou can use {name} {owner}",
+    "reset": "Send the user ID to reset (the bot treats them as brand new: replies once, then deletes).",
 }
 
 # media types we can re-send when a message gets deleted
@@ -28,6 +29,7 @@ async def menu():
     rows = [("✏️ Auto-reply message", "reply_text"),
             ("📨 Forward deleted: ON" if s["forward_deleted"] else "📨 Forward deleted: OFF", "toggle_fwd"),
             ("🟢 Auto-reply ON" if s["enabled"] else "🔴 Auto-reply OFF", "toggle"),
+            ("♻️ Reset a person", "reset"),
             ("👀 Preview", "preview")]
     return InlineKeyboardMarkup(inline_keyboard=[[Btn(text=t, callback_data=d)] for t, d in rows])
 
@@ -62,7 +64,12 @@ async def receive(m: Message):
     key = waiting.get(m.from_user.id)
     if not key:
         return await m.answer("Use /settings")
-    await db.set_setting(key, m.html_text)
+    if key == "reset":
+        if not m.text.isdecimal():
+            return await m.answer("Send the numeric user ID.")
+        db.reset(int(m.text))
+    else:
+        await db.set_setting(key, m.html_text)
     waiting.pop(m.from_user.id)
     await m.answer("✅ Saved", reply_markup=await menu())
 
@@ -91,6 +98,7 @@ async def incoming(m: Message, bot: Bot):
     if m.from_user.id == config.OWNER_ID:
         if not getattr(m, "is_from_offline", False):
             await db.approve(m.chat.id)  # you replied yourself, so the bot stays silent for this person from now on
+            logging.info("You wrote to %s, so the bot is now silent for them (use Reset to undo)", m.chat.id)
         return
     user = m.from_user
     if user.is_bot or user.id == 777000:
@@ -99,6 +107,7 @@ async def incoming(m: Message, bot: Bot):
     async with locks[user.id]:
         s = await db.settings()
         if not s["enabled"] or db.is_approved(user.id):
+            logging.info("Skipping %s (auto-reply off or you already replied to them)", user.id)
             return
         if db.has_replied(user.id):
             return await remove(bot, m)  # already got the one reply: delete everything else
@@ -134,16 +143,37 @@ async def forward_entry(bot, e):
     except Exception:
         logging.exception("Could not forward deleted message. Send /start to your bot first")
 
+warned = {"delete": False}
+
+async def tell_owner_once(bot, text):
+    if warned["delete"]:
+        return
+    warned["delete"] = True
+    try:
+        await bot.send_message(config.OWNER_ID, text)
+    except Exception:
+        logging.exception("Could not message owner")
+
 async def remove(bot, m):
     """Delete the person's message from your chat (and send it to you first if forwarding is on)."""
     s = await db.settings()
+    try:
+        conn = await bot.get_business_connection(m.business_connection_id)
+        if conn.rights is not None and not conn.rights.can_delete_all_messages:
+            return await tell_owner_once(bot,
+                "⚠️ I can't delete messages yet.\nOpen Telegram > Settings > Business > Chatbots > your bot "
+                "and turn on <b>Delete received messages</b>.")
+    except Exception:
+        logging.exception("Could not check bot permissions")
     e = db.cache_pop(m.chat.id, m.message_id)  # take it out so it isn't forwarded twice
     if e and s["forward_deleted"]:
         await forward_entry(bot, e)
     try:
         await bot.delete_business_messages(m.business_connection_id, [m.message_id])
-    except Exception:
-        logging.exception("Delete failed: turn on 'Delete messages' for the bot in Telegram > Settings > Business > Chatbots")
+    except Exception as err:
+        logging.exception("Delete failed")
+        await tell_owner_once(bot, f"⚠️ Delete failed: {html.escape(str(err))}\nCheck that <b>Delete received messages</b> "
+                                   "is on for the bot in Telegram > Settings > Business > Chatbots.")
 
 @business.deleted_business_messages()
 async def deleted(event, bot: Bot):

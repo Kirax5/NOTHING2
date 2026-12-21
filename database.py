@@ -50,6 +50,10 @@ async def approve(uid):
     data["users"].setdefault(str(uid), {})["approved"] = True
     save()
 
+def reset(uid):
+    data["users"].pop(str(uid), None)
+    save()
+
 # ---- message cache (Telegram doesn't tell us what was deleted, so we remember) ----
 def cache_put(chat_id, message_id, entry):
     cache = data["cache"]
