@@ -1,0 +1,161 @@
+import asyncio, html, logging
+from collections import defaultdict
+from aiohttp import web
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.client.default import DefaultBotProperties
+from aiogram.filters import Command
+from aiogram.types import CallbackQuery, InlineKeyboardButton as Btn, InlineKeyboardMarkup, Message
+import config, database as db
+
+logging.basicConfig(level=logging.INFO)
+admin = Router()
+admin.message.filter(F.from_user.id == config.OWNER_ID)          # owner only
+admin.callback_query.filter(F.from_user.id == config.OWNER_ID)   # owner only
+business = Router()
+locks = defaultdict(asyncio.Lock)
+waiting = {}  # what the owner is currently editing
+
+PROMPTS = {
+    "reply_text": "Send the new auto-reply message.\nYou can use {name} {owner}",
+    "cooldown_minutes": "Send how many minutes to wait before replying to the same person again (0-1440).",
+}
+
+# media types we can re-send when a message gets deleted
+MEDIA = ("photo", "video", "animation", "voice", "video_note", "audio", "document", "sticker")
+NO_CAPTION = ("video_note", "sticker")
+
+async def menu():
+    s = await db.settings()
+    rows = [("✏️ Auto-reply message", "reply_text"),
+            (f"⏱ Cooldown: {s['cooldown_minutes']} min", "cooldown_minutes"),
+            ("📨 Forward deleted: ON" if s["forward_deleted"] else "📨 Forward deleted: OFF", "toggle_fwd"),
+            ("🟢 Auto-reply ON" if s["enabled"] else "🔴 Auto-reply OFF", "toggle"),
+            ("👀 Preview", "preview")]
+    return InlineKeyboardMarkup(inline_keyboard=[[Btn(text=t, callback_data=d)] for t, d in rows])
+
+def fill(template, name, owner):
+    for key, val in {"name": html.escape(name), "owner": html.escape(owner)}.items():
+        template = template.replace("{%s}" % key, val)
+    return template
+
+@admin.message(Command("start", "settings"))
+async def start(m: Message):
+    waiting.pop(m.from_user.id, None)
+    await m.answer("⚙️ Chat guard settings", reply_markup=await menu())
+
+@admin.callback_query()
+async def buttons(q: CallbackQuery):
+    s = await db.settings()
+    if q.data == "toggle":
+        await db.set_setting("enabled", not s["enabled"])
+        await q.message.edit_reply_markup(reply_markup=await menu())
+    elif q.data == "toggle_fwd":
+        await db.set_setting("forward_deleted", not s["forward_deleted"])
+        await q.message.edit_reply_markup(reply_markup=await menu())
+    elif q.data == "preview":
+        await q.message.answer(fill(s["reply_text"], "Friend", q.from_user.first_name))
+    elif q.data in PROMPTS:
+        waiting[q.from_user.id] = q.data
+        await q.message.answer(PROMPTS[q.data], parse_mode=None)
+    await q.answer()
+
+@admin.message(F.text)
+async def receive(m: Message):
+    key = waiting.get(m.from_user.id)
+    if not key:
+        return await m.answer("Use /settings")
+    if key == "reply_text":
+        await db.set_setting(key, m.html_text)
+    else:
+        if not m.text.isdecimal() or not 0 <= int(m.text) <= 1440:
+            return await m.answer("Choose a number from 0 to 1440.")
+        await db.set_setting(key, int(m.text))
+    waiting.pop(m.from_user.id)
+    await m.answer("✅ Saved", reply_markup=await menu())
+
+# ---------- remember incoming messages so deleted ones can be forwarded ----------
+def remember(m: Message):
+    entry = {"name": m.from_user.full_name, "uid": m.from_user.id, "date": m.date.isoformat(),
+             "text": m.html_text if m.text else (m.html_text if m.caption else None)}
+    for kind in MEDIA:
+        obj = getattr(m, kind)
+        if obj:
+            entry["kind"] = kind
+            entry["file_id"] = obj[-1].file_id if kind == "photo" else obj.file_id
+            break
+    if entry["text"] or "kind" in entry:
+        db.cache_put(m.chat.id, m.message_id, entry)
+
+async def is_owner_conn(bot, conn_id):
+    conn = await bot.get_business_connection(conn_id)
+    return conn if conn.user.id == config.OWNER_ID and conn.is_enabled else None
+
+@business.business_message()
+async def incoming(m: Message, bot: Bot):
+    conn = await is_owner_conn(bot, m.business_connection_id)
+    if not conn or m.sender_business_bot or not m.from_user:
+        return
+    if m.from_user.id == config.OWNER_ID:
+        if not getattr(m, "is_from_offline", False):
+            await db.approve(m.chat.id)  # you replied yourself, so the bot stays silent for this person from now on
+        return
+    user = m.from_user
+    if user.is_bot or user.id == 777000:
+        return
+    remember(m)
+    async with locks[user.id]:
+        s = await db.settings()
+        if not s["enabled"] or db.is_approved(user.id):
+            return
+        ago = db.seconds_since_reply(user.id)
+        if ago is not None and ago < s["cooldown_minutes"] * 60:
+            return
+        try:
+            await bot.send_message(m.chat.id, fill(s["reply_text"], user.first_name, conn.user.first_name),
+                                   business_connection_id=conn.id)
+            await db.mark_replied(user.id)
+        except Exception:
+            logging.exception("Reply failed: allow replying in Chat Automation")
+
+@business.edited_business_message()
+async def edited(m: Message, bot: Bot):
+    if m.from_user and m.from_user.id != config.OWNER_ID and not m.from_user.is_bot:
+        if await is_owner_conn(bot, m.business_connection_id):
+            remember(m)  # keep the latest version
+
+@business.deleted_business_messages()
+async def deleted(event, bot: Bot):
+    s = await db.settings()
+    if not await is_owner_conn(bot, event.business_connection_id):
+        return
+    for mid in event.message_ids:
+        e = db.cache_pop(event.chat.id, mid)
+        if not e or not s["forward_deleted"]:
+            continue
+        head = (f"🗑 <b>Deleted message</b>\n{html.escape(e['name'])} (<code>{e['uid']}</code>)\n"
+                f"🕒 {e['date'][:16].replace('T', ' ')} UTC")
+        try:
+            if "kind" not in e:
+                await bot.send_message(config.OWNER_ID, f"{head}\n\n{e['text']}")
+            else:
+                await bot.send_message(config.OWNER_ID, head)
+                send = getattr(bot, "send_" + e["kind"])
+                extra = {} if e["kind"] in NO_CAPTION or not e["text"] else {"caption": e["text"]}
+                await send(config.OWNER_ID, e["file_id"], **extra)
+        except Exception:
+            logging.exception("Could not forward deleted message. Send /start to your bot first")
+
+async def main():
+    app = web.Application()
+    app.router.add_get("/", lambda r: web.Response(text="OK"))
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", config.PORT).start()
+    bot = Bot(config.BOT_TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
+    dp = Dispatcher()
+    dp.include_routers(admin, business)
+    await bot.delete_webhook()
+    await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+
+if __name__ == "__main__":
+    asyncio.run(main())
