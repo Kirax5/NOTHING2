@@ -116,15 +116,20 @@ async def edited(m: Message, bot: Bot):
             remember(m)  # keep the latest version
 
 async def forward_entry(bot, e):
-    head = (f"🗑 <b>Deleted message</b>\n{html.escape(e['name'])} (<code>{e['uid']}</code>)\n"
-            f"🕒 {e['date'][:16].replace('T', ' ')} UTC")
+    """Send a deleted message to you with a 'Forwarded from <name>' tag."""
+    tag = f'Forwarded from <a href="tg://user?id={e["uid"]}">{html.escape(e["name"])}</a>'
+    text = e["text"] or ""
     try:
         if "kind" not in e:
-            await bot.send_message(config.OWNER_ID, f"{head}\n\n{e['text']}")
+            await bot.send_message(config.OWNER_ID, f"{tag}\n{text}"[:4096])
         else:
-            await bot.send_message(config.OWNER_ID, head)
             send = getattr(bot, "send_" + e["kind"])
-            extra = {} if e["kind"] in NO_CAPTION or not e["text"] else {"caption": e["text"]}
+            caption = f"{tag}\n{text}" if text else tag
+            if e["kind"] in NO_CAPTION or len(caption) > 1024:
+                await bot.send_message(config.OWNER_ID, tag)
+                extra = {"caption": text} if text and len(text) <= 1024 and e["kind"] not in NO_CAPTION else {}
+            else:
+                extra = {"caption": caption}
             await send(config.OWNER_ID, e["file_id"], **extra)
     except Exception:
         logging.exception("Could not forward deleted message. Send /start to your bot first")
