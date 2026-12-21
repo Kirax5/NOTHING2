@@ -3,7 +3,6 @@ import os
 # Fill these in Render's Environment tab (recommended) or replace the defaults here.
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")            # from @BotFather
 OWNER_ID = int(os.getenv("OWNER_ID", "0"))        # your numeric Telegram ID
-MONGO_URL = os.getenv("MONGO_URL", "")
 PORT = int(os.getenv("PORT", "10000"))
 
 # Starting values only. Change them later inside the bot with /settings

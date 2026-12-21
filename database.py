@@ -1,29 +1,43 @@
-from pymongo import AsyncMongoClient, ReturnDocument
+"""Small JSON file storage (no database server)."""
+import json, os
 import config
 
-db = AsyncMongoClient(config.MONGO_URL)["chatguard"]
+PATH = "data.json"
+try:
+    with open(PATH) as f:
+        data = json.load(f)
+except FileNotFoundError:
+    data = {"settings": {}, "users": {}}
+
+def save():
+    with open(PATH + ".tmp", "w") as f:
+        json.dump(data, f)
+    os.replace(PATH + ".tmp", PATH)
 
 async def settings():
-    saved = await db.settings.find_one({"_id": "main"}) or {}
-    return {**config.DEFAULTS, **saved}
+    return {**config.DEFAULTS, **data["settings"]}
 
 async def set_setting(key, value):
-    await db.settings.update_one({"_id": "main"}, {"$set": {key: value}}, upsert=True)
+    data["settings"][key] = value
+    save()
 
 async def get_user(uid):
-    return await db.users.find_one({"_id": uid}) or {}
+    return data["users"].get(str(uid), {})
 
 async def add_warn(uid):
-    doc = await db.users.find_one_and_update(
-        {"_id": uid}, {"$inc": {"warns": 1}}, upsert=True,
-        return_document=ReturnDocument.AFTER)
-    return doc["warns"]
+    user = data["users"].setdefault(str(uid), {})
+    user["warns"] = user.get("warns", 0) + 1
+    save()
+    return user["warns"]
 
 async def approve(uid):
-    await db.users.update_one({"_id": uid}, {"$set": {"approved": True, "blocked": False, "warns": 0}}, upsert=True)
+    data["users"][str(uid)] = {"approved": True, "blocked": False, "warns": 0}
+    save()
 
 async def block(uid):
-    await db.users.update_one({"_id": uid}, {"$set": {"blocked": True, "approved": False}}, upsert=True)
+    data["users"].setdefault(str(uid), {}).update(blocked=True, approved=False)
+    save()
 
 async def reset(uid):
-    await db.users.delete_one({"_id": uid})
+    data["users"].pop(str(uid), None)
+    save()
