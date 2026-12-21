@@ -17,7 +17,7 @@ waiting = {}  # what the owner is currently editing
 
 PROMPTS = {
     "warn_text": "Send the new warning message.\nYou can use {name} {owner} {warns} {max}",
-    "block_text": "Send the new block message.\nYou can use {name} {owner} {max}",
+    "block_text": "Send the new goodbye message (sent right after the last warning).\nYou can use {name} {owner} {max}",
     "max_warns": "Send the number of warnings (1-20).",
     "approve": "Send the user ID to allow (never warned).",
     "unblock": "Send the user ID to unblock and reset.",
@@ -25,7 +25,7 @@ PROMPTS = {
 
 async def menu():
     s = await db.settings()
-    rows = [("✏️ Warning message", "warn_text"), ("🚫 Block message", "block_text"),
+    rows = [("✏️ Warning message", "warn_text"), ("👋 Goodbye message", "block_text"),
             (f"🔢 Max warns: {s['max_warns']}", "max_warns"),
             ("✅ Allow user", "approve"), ("♻️ Unblock user", "unblock"),
             ("🟢 Guard ON" if s["enabled"] else "🔴 Guard OFF", "toggle"),
@@ -59,6 +59,22 @@ def choice(uid):
     return InlineKeyboardMarkup(inline_keyboard=[[
         Btn(text="✅ Approve", callback_data=f"ok:{uid}"),
         Btn(text="🚫 Block", callback_data=f"no:{uid}")]])
+
+def limit_choice(uid):
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        Btn(text="♻️ Unblock", callback_data=f"ub:{uid}"),
+        Btn(text="🙈 Ignore", callback_data=f"ig:{uid}")]])
+
+@admin.callback_query(F.data.regexp(r"^(ub|ig):\d+$"))
+async def limit_decision(q: CallbackQuery):
+    action, uid = q.data.split(":")
+    if action == "ub":
+        await db.reset(int(uid))
+        result = "♻️ Unblocked (warnings reset)"
+    else:
+        result = "🙈 Ignored: user stays blocked"
+    await q.message.edit_text(f"{result}\nUser ID: <code>{uid}</code>", reply_markup=None)
+    await q.answer(result)
 
 async def remove(bot, m):
     try:
@@ -123,24 +139,30 @@ async def guard(m: Message, bot: Bot):
         if data.get("blocked"):
             return await remove(bot, m)
         warns = await db.add_warn(user.id)
-        over = warns > s["max_warns"]
-        text = fill(s["block_text" if over else "warn_text"], user.first_name,
-                    conn.user.first_name, warns, s["max_warns"])
+        limit = warns >= s["max_warns"]
+        owner_name = conn.user.first_name
         try:
-            await bot.send_message(m.chat.id, text, business_connection_id=conn.id)
+            await bot.send_message(m.chat.id, fill(s["warn_text"], user.first_name, owner_name,
+                                   warns, s["max_warns"]), business_connection_id=conn.id)
+            if limit:  # last warning sent, now the goodbye message
+                await bot.send_message(m.chat.id, fill(s["block_text"], user.first_name, owner_name,
+                                       warns, s["max_warns"]), business_connection_id=conn.id)
         except Exception:
             logging.exception("Reply failed: allow replying in Chat Automation")
-        if over:
-            await db.block(user.id)
-            await remove(bot, m)
-        if warns == 1 or over:
-            head = "🚫 Auto-blocked" if over else "📩 New user. Approve or block?"
-            try:
+        if limit:
+            await db.block(user.id)  # blocked automatically on the last warn
+        try:
+            if limit:
                 await bot.send_message(config.OWNER_ID,
-                    f"{head}\n{html.escape(user.full_name)} (<code>{user.id}</code>)",
+                    f"⚠️ <b>{html.escape(user.full_name)}</b> (<code>{user.id}</code>) reached the "
+                    f"warning limit ({warns}/{s['max_warns']}) and was blocked.\n\n"
+                    "Do you want to unblock or ignore?", reply_markup=limit_choice(user.id))
+            elif warns == 1:
+                await bot.send_message(config.OWNER_ID,
+                    f"📩 New user. Approve or block?\n{html.escape(user.full_name)} (<code>{user.id}</code>)",
                     reply_markup=choice(user.id))
-            except Exception:
-                logging.exception("Send /start to your bot first")
+        except Exception:
+            logging.exception("Send /start to your bot first")
 
 async def main():
     app = web.Application()

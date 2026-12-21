@@ -9,7 +9,7 @@ PORT = int(os.getenv("PORT", "10000"))
 DEFAULTS = {
     "warn_text": "{name}, {owner} is unavailable 😉\nPlease wait for a reply.\n"
                  "You will be blocked after {max} warns! Warning {warns}/{max} 😏",
-    "block_text": "{name}, you crossed {max} warnings. Blocked 🚫",
+    "block_text": "Ehm...! That was your Last warn, Bye Bye see you LOL",
     "max_warns": 3,
     "enabled": True,
 }
