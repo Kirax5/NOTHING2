@@ -3,6 +3,15 @@ import json, os, time
 import config
 
 PATH = "data.json"
+# Built-in defaults, so the bot still works even if an old config.py is deployed
+DEFAULTS = {
+    "reply_text": "{name}, {owner} is unavailable 😉\n"
+                  "To talk with you, you gotta level up and get some rizz first "
+                  "to talk to me until you're mute",
+    "cooldown_minutes": 60,
+    "enabled": True,
+    "forward_deleted": True,
+}
 CACHE_LIMIT = 1000  # how many recent incoming messages to remember
 
 try:
@@ -20,7 +29,7 @@ def save():
     os.replace(PATH + ".tmp", PATH)
 
 async def settings():
-    return {**config.DEFAULTS, **data["settings"]}
+    return {**DEFAULTS, **config.DEFAULTS, **data["settings"]}
 
 async def set_setting(key, value):
     data["settings"][key] = value
